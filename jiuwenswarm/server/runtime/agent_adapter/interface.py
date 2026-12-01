@@ -244,7 +244,7 @@ def _person_drove_turn(request: AgentRequest, *, is_team_mode: bool) -> bool:
     Background recommendation, team members, Heartbeat, cron and another Session's Agent start
     turns the person did not ask for (topic spec D4).
     """
-    if is_team_mode or _session_message_owns_completion(request):
+    if request.channel_id == "ag-ui" or is_team_mode or _session_message_owns_completion(request):
         return False
     if is_interrupt_resume_payload(request.params):
         return True
@@ -1154,11 +1154,12 @@ def _normalize_nested_stream_chunk(
     payload = chunk.payload
     if payload is None:
         return None
-    if isinstance(payload, dict):
-        is_complete = payload.get("is_complete") is True
-        has_event_type = bool(payload.get("event_type"))
-        if is_complete and not has_event_type:
-            return None
+    if (
+        isinstance(payload, dict)
+        and payload.get("is_complete") is True
+        and set(payload) == {"is_complete"}
+    ):
+        return None
     return replace(chunk, is_complete=False)
 
 
@@ -1451,6 +1452,15 @@ def build_user_prompt(content: str | dict, files: dict, channel: str, language: 
         metadata=metadata,
         origin_kind=origin_kind,
     ).render()
+
+
+def _validate_application_channel(request: AgentRequest) -> None:
+    from jiuwenswarm.runtime.client_tools import validate_application_request
+    from jiuwenswarm.server.runtime.session.session_metadata import get_session_metadata
+
+    if request.session_id:
+        metadata = get_session_metadata(request.session_id, enable_writeback=False)
+        validate_application_request(request, metadata)
 
 
 class JiuWenSwarm:
@@ -2010,7 +2020,7 @@ class JiuWenSwarm:
         }
         if _request_debug:
             inputs["_request_debug"] = True
-        skip_a2ui = bool(
+        skip_a2ui = request_channel == "ag-ui" or bool(
             request.metadata and request.metadata.get("skip_a2ui") is True
         )
         if skip_a2ui:
@@ -2357,7 +2367,11 @@ class JiuWenSwarm:
         return await self._get_management_requests()._handle_session_asset_request(request)
 
     async def _handle_assets_package_request(self, request: AgentRequest) -> AgentResponse | None:
-        if request.req_method not in (ReqMethod.ASSETS_EXPORT, ReqMethod.ASSETS_IMPORT):
+        if request.req_method not in (
+            ReqMethod.ASSETS_EXPORT,
+            ReqMethod.ASSETS_IMPORT,
+            ReqMethod.ASSETS_STAGE_LOCAL,
+        ):
             return None
         return await self._get_management_requests().handle_assets_package_request(request)
 
@@ -2833,6 +2847,16 @@ class JiuWenSwarm:
 
         支持多 session 并发执行，同 session 内任务按先进后出顺序执行.
         """
+        _validate_application_channel(request)
+        if request.channel_id == "ag-ui" and request.req_method == ReqMethod.CHAT_SEND:
+            payload = {}
+            async with aclosing(self._process_message_stream(request)) as stream:
+                async for chunk in stream:
+                    payload = chunk.payload or payload
+            return AgentResponse(
+                request_id=request.request_id, channel_id=request.channel_id,
+                ok=payload.get("state") in {"completed", "waiting_client_tools"}, payload=payload,
+            )
         if request.req_method == ReqMethod.CHAT_CANCEL:
             return await self._process_interrupt(request)
 
@@ -3365,6 +3389,7 @@ class JiuWenSwarm:
         self, request: AgentRequest
     ) -> AsyncIterator[AgentResponseChunk]:
         """Dispatch execution through request-owned projection/history services."""
+        _validate_application_channel(request)
         from jiuwenswarm.server.runtime.agent_adapter.stream_execution import (
             StreamExecutionPorts, StreamExecutionService,
         )
@@ -3665,7 +3690,7 @@ class JiuWenSwarm:
         Returns:
             包含压缩结果的字典:
             - result: "busy" | "compressed" | "noop"
-            - stats: 压缩统计信息（仅当 result == "compressed" 时）
+            - stats: 压缩成功且前后统计可用时返回压缩统计信息
         """
         adapter = self._adapter
         if adapter is None:
@@ -3928,6 +3953,7 @@ class JiuWenSwarm:
         self, request: AgentRequest
     ) -> AsyncIterator[AgentResponseChunk]:
         """Delegate continuation execution and persistence to its owned service."""
+        _validate_application_channel(request)
         from jiuwenswarm.server.runtime.agent_adapter.control_input_execution import (
             ControlInputExecutionService, ControlInputPorts,
         )
