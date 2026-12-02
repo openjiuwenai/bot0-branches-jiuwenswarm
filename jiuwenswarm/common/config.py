@@ -878,8 +878,9 @@ def update_config(mutator, *, lock_timeout: float = 10.0) -> Any:
     portalocker 文件锁防跨进程并发（AgentServer+Gateway 两个 PID 同时写），
     threading.Lock 防同进程多线程。整个 load→mutate→dump 在锁内为原子临界区。
 
-    警告：双层锁均不可重入。mutator 内不得调用任何会再次进入 update_config
-    的函数（ensure_defaults_list_in_config、update_default_models_in_config 等），
+    警告：双层锁均不可重入。mutator 内不得调用任何会再次进入 config_write_lock
+    的函数（ensure_defaults_list_in_config、update_default_models_in_config、
+    prune/update_external_cli_path_histories_in_config 等），
     否则同进程二次获取锁将死锁。如需在写盘后读取展示数据，请在 update_config
     返回后另起一次独立调用（此时锁已释放，安全）。
     """
@@ -3281,33 +3282,37 @@ def prune_external_cli_path_histories_in_config(cli_agent: str, remove_paths: li
     if not name or not remove_set:
         return surviving
 
-    data = load_yaml_round_trip(CONFIG_YAML_PATH)
-    current = data
-    path_so_far: list[str] = []
-    for segment in EXTERNAL_CLI_PATH_HISTORIES_CONFIG_PATH[:-1]:
-        path_so_far.append(segment)
-        current = _ensure_config_object(current, segment, ".".join(path_so_far))
-    key = EXTERNAL_CLI_PATH_HISTORIES_CONFIG_PATH[-1]
-    histories = current.get(key)
-    if not isinstance(histories, dict) or not isinstance(histories.get(name), list):
-        return surviving
-    seen: set[str] = set()
-    for path in histories[name]:
-        value = str(path or "").strip()
-        if not value or value in seen:
-            continue
-        seen.add(value)
-        if value not in remove_set:
-            surviving.append(value)
-    if surviving == [str(path or "").strip() for path in histories[name] if str(path or "").strip()]:
-        return surviving  # Nothing to drop: leave the file untouched.
-    if surviving:
-        histories[name] = surviving
-    else:
-        histories.pop(name, None)
-    if not histories:
-        current.pop(key, None)
-    dump_yaml_round_trip(CONFIG_YAML_PATH, data)
+    # Cross-process read-modify-write: the gateway process runs the sibling
+    # prune against the same config.yaml, so hold the shared write boundary
+    # (threading lock + portalocker) across load and dump.
+    with config_write_lock():
+        data = load_yaml_round_trip(CONFIG_YAML_PATH)
+        current = data
+        path_so_far: list[str] = []
+        for segment in EXTERNAL_CLI_PATH_HISTORIES_CONFIG_PATH[:-1]:
+            path_so_far.append(segment)
+            current = _ensure_config_object(current, segment, ".".join(path_so_far))
+        key = EXTERNAL_CLI_PATH_HISTORIES_CONFIG_PATH[-1]
+        histories = current.get(key)
+        if not isinstance(histories, dict) or not isinstance(histories.get(name), list):
+            return surviving
+        seen: set[str] = set()
+        for path in histories[name]:
+            value = str(path or "").strip()
+            if not value or value in seen:
+                continue
+            seen.add(value)
+            if value not in remove_set:
+                surviving.append(value)
+        if surviving == [str(path or "").strip() for path in histories[name] if str(path or "").strip()]:
+            return surviving  # Nothing to drop: leave the file untouched.
+        if surviving:
+            histories[name] = surviving
+        else:
+            histories.pop(name, None)
+        if not histories:
+            current.pop(key, None)
+        dump_yaml_round_trip(CONFIG_YAML_PATH, data)
     return surviving
 
 
@@ -3317,73 +3322,81 @@ def replace_teams_in_config(front_payload: dict[str, Any]) -> None:
     Keep legacy top-level ``team`` config intact for backward compatibility.
 
     If team array is empty, delete ``modes.team`` from config.
+
+    Reentrancy: the caller must not already hold config_write_lock.
     """
     if not isinstance(front_payload, dict):
         raise ValueError("payload must be an object")
 
-    teams_raw = front_payload.get("team")
-    data = _load_yaml_round_trip(_CONFIG_YAML_PATH)
+    # Cross-process read-modify-write on the same config.yaml as the gateway
+    # prune: both loads and the dumps below must serialize under the shared
+    # write boundary, or the second (reloaded) snapshot can roll back a prune
+    # that lands between them. Validation helpers called here never take the
+    # lock themselves.
+    with config_write_lock():
+        teams_raw = front_payload.get("team")
+        data = _load_yaml_round_trip(_CONFIG_YAML_PATH)
 
-    panel_cfg_modified = False
-    agent_registry = None
-    if "agents" in front_payload:
-        agent_registry = _build_front_agent_registry(front_payload)
-        panel_cfg = data.get("web_config_panel")
-        if not isinstance(panel_cfg, dict):
-            panel_cfg = {}
-            data["web_config_panel"] = panel_cfg
-        if agent_registry:
-            panel_cfg["agent_team_agents"] = agent_registry
-        else:
-            panel_cfg.pop("agent_team_agents", None)
-        panel_cfg_modified = True
+        panel_cfg_modified = False
+        agent_registry = None
+        if "agents" in front_payload:
+            agent_registry = _build_front_agent_registry(front_payload)
+            panel_cfg = data.get("web_config_panel")
+            if not isinstance(panel_cfg, dict):
+                panel_cfg = {}
+                data["web_config_panel"] = panel_cfg
+            if agent_registry:
+                panel_cfg["agent_team_agents"] = agent_registry
+            else:
+                panel_cfg.pop("agent_team_agents", None)
+            panel_cfg_modified = True
 
-    # 空数组：删除 modes.team 配置项
-    if isinstance(teams_raw, list) and not teams_raw:
-        if "modes" in data and isinstance(data["modes"], dict) and "team" in data["modes"]:
-            del data["modes"]["team"]
-        _dump_yaml_round_trip(_CONFIG_YAML_PATH, data)
-        return
+        # 空数组：删除 modes.team 配置项
+        if isinstance(teams_raw, list) and not teams_raw:
+            if "modes" in data and isinstance(data["modes"], dict) and "team" in data["modes"]:
+                del data["modes"]["team"]
+            _dump_yaml_round_trip(_CONFIG_YAML_PATH, data)
+            return
 
-    # 非空数组：正常构建并保存
-    team_mapping = _build_modes_team_mapping(front_payload)
+        # 非空数组：正常构建并保存
+        team_mapping = _build_modes_team_mapping(front_payload)
 
-    data = load_yaml_round_trip(CONFIG_YAML_PATH)
-    # Merge web_config_panel back into reloaded data (it was written earlier in this function)
-    if panel_cfg_modified:
-        if "web_config_panel" not in data or not isinstance(data.get("web_config_panel"), dict):
-            data["web_config_panel"] = {}
-        if agent_registry:
-            data["web_config_panel"]["agent_team_agents"] = agent_registry
-        else:
-            data.get("web_config_panel", {}).pop("agent_team_agents", None)
-    if "modes" not in data or not isinstance(data["modes"], dict):
-        data["modes"] = {}
-    # Keep settings owned by other panels and built-in CLI model catalogs
-    # when the team editor replaces the team mapping.
-    existing_teams = data["modes"].get("team")
-    if isinstance(existing_teams, dict):
-        reminder_team, reminder_key = TEAM_CODE_TODO_REMINDER_DISABLED_CONFIG_PATH[-2:]
-        for team_name, transformed_team in team_mapping.items():
-            existing_team = existing_teams.get(team_name)
-            if not isinstance(existing_team, dict):
-                continue
-            if team_name == reminder_team and reminder_key in existing_team:
-                transformed_team.setdefault(reminder_key, existing_team[reminder_key])
-            agents = transformed_team.get("external_cli_agents")
-            if isinstance(agents, list):
-                _carry_over_builtin_models(agents, existing_team.get("external_cli_agents"))
-    # The team-editor payload carries no path histories. The key lives under
-    # modes.team, so a plain replace would silently drop history appended by
-    # config.set between two team saves — carry the current value over.
-    default_team = team_mapping.get("jiuwen_team")
-    if isinstance(default_team, dict) and "external_cli_path_histories" not in default_team:
-        if isinstance(existing_teams, dict) and isinstance(existing_teams.get("jiuwen_team"), dict):
-            histories = existing_teams["jiuwen_team"].get("external_cli_path_histories")
-            if histories:
-                default_team["external_cli_path_histories"] = histories
-    data["modes"]["team"] = team_mapping
-    dump_yaml_round_trip(CONFIG_YAML_PATH, data)
+        data = load_yaml_round_trip(CONFIG_YAML_PATH)
+        # Merge web_config_panel back into reloaded data (it was written earlier in this function)
+        if panel_cfg_modified:
+            if "web_config_panel" not in data or not isinstance(data.get("web_config_panel"), dict):
+                data["web_config_panel"] = {}
+            if agent_registry:
+                data["web_config_panel"]["agent_team_agents"] = agent_registry
+            else:
+                data.get("web_config_panel", {}).pop("agent_team_agents", None)
+        if "modes" not in data or not isinstance(data["modes"], dict):
+            data["modes"] = {}
+        # Keep settings owned by other panels and built-in CLI model catalogs
+        # when the team editor replaces the team mapping.
+        existing_teams = data["modes"].get("team")
+        if isinstance(existing_teams, dict):
+            reminder_team, reminder_key = TEAM_CODE_TODO_REMINDER_DISABLED_CONFIG_PATH[-2:]
+            for team_name, transformed_team in team_mapping.items():
+                existing_team = existing_teams.get(team_name)
+                if not isinstance(existing_team, dict):
+                    continue
+                if team_name == reminder_team and reminder_key in existing_team:
+                    transformed_team.setdefault(reminder_key, existing_team[reminder_key])
+                agents = transformed_team.get("external_cli_agents")
+                if isinstance(agents, list):
+                    _carry_over_builtin_models(agents, existing_team.get("external_cli_agents"))
+        # The team-editor payload carries no path histories. The key lives under
+        # modes.team, so a plain replace would silently drop history appended by
+        # config.set between two team saves — carry the current value over.
+        default_team = team_mapping.get("jiuwen_team")
+        if isinstance(default_team, dict) and "external_cli_path_histories" not in default_team:
+            if isinstance(existing_teams, dict) and isinstance(existing_teams.get("jiuwen_team"), dict):
+                histories = existing_teams["jiuwen_team"].get("external_cli_path_histories")
+                if histories:
+                    default_team["external_cli_path_histories"] = histories
+        data["modes"]["team"] = team_mapping
+        dump_yaml_round_trip(CONFIG_YAML_PATH, data)
 
 
 def _ensure_config_object(parent: dict[str, Any], key: str, path: str) -> dict[str, Any]:
@@ -3521,47 +3534,51 @@ def _carry_over_builtin_models(agents: list[dict[str, Any]], existing: Any) -> N
 
 def update_external_cli_agents_in_config(agents: list[str | dict[str, Any]], publish_url: str | None = None) -> None:
     """Update the external CLI agent switches for the default team."""
-    data = load_yaml_round_trip(CONFIG_YAML_PATH)
-    current = data
-    path_so_far: list[str] = []
-    for segment in EXTERNAL_CLI_AGENTS_CONFIG_PATH[:-1]:
-        path_so_far.append(segment)
-        current = _ensure_config_object(current, segment, ".".join(path_so_far))
+    # Same cross-process write boundary as the sibling history functions:
+    # one config panel save calls this, then the history update, then the
+    # builtin-models refresh — each must serialize against the gateway prune.
+    with config_write_lock():
+        data = load_yaml_round_trip(CONFIG_YAML_PATH)
+        current = data
+        path_so_far: list[str] = []
+        for segment in EXTERNAL_CLI_AGENTS_CONFIG_PATH[:-1]:
+            path_so_far.append(segment)
+            current = _ensure_config_object(current, segment, ".".join(path_so_far))
 
-    normalized_agents = _normalize_external_cli_agents(agents, "external_cli_agents")
-    # The switch payload only names the CLI kinds, so the built-in model
-    # catalog already configured for a kind must survive the rewrite.
-    _carry_over_builtin_models(normalized_agents, current.get(EXTERNAL_CLI_AGENTS_CONFIG_PATH[-1]))
-    if normalized_agents:
-        current[EXTERNAL_CLI_AGENTS_CONFIG_PATH[-1]] = normalized_agents
-    else:
-        current.pop(EXTERNAL_CLI_AGENTS_CONFIG_PATH[-1], None)
-
-    if _requires_external_transport(normalized_agents):
-        external_transport = current.get(EXTERNAL_TRANSPORT_CONFIG_PATH[-1])
-        if isinstance(external_transport, dict):
-            transport_type = str(external_transport.get("type") or "").strip()
-            params = external_transport.get("params")
-            params = dict(params) if isinstance(params, dict) else {}
+        normalized_agents = _normalize_external_cli_agents(agents, "external_cli_agents")
+        # The switch payload only names the CLI kinds, so the built-in model
+        # catalog already configured for a kind must survive the rewrite.
+        _carry_over_builtin_models(normalized_agents, current.get(EXTERNAL_CLI_AGENTS_CONFIG_PATH[-1]))
+        if normalized_agents:
+            current[EXTERNAL_CLI_AGENTS_CONFIG_PATH[-1]] = normalized_agents
         else:
-            transport_type = ""
-            params = {}
-        if transport_type and transport_type != "hybrid":
-            raise ValueError(
-                "external_cli_agents needs a cross-process agent but external_transport.type must be hybrid"
-            )
-        if not params.get("external_publish_url"):
-            url = str(publish_url or "").strip()
-            if not url:
-                raise ValueError(
-                    "external_cli_agents needs a cross-process agent but external_cli_publish_url is empty"
-                )
-            params["external_publish_url"] = url
-        current[EXTERNAL_TRANSPORT_CONFIG_PATH[-1]] = {"type": "hybrid", "params": params}
-    else:
-        current.pop(EXTERNAL_TRANSPORT_CONFIG_PATH[-1], None)
+            current.pop(EXTERNAL_CLI_AGENTS_CONFIG_PATH[-1], None)
 
-    dump_yaml_round_trip(CONFIG_YAML_PATH, data)
+        if _requires_external_transport(normalized_agents):
+            external_transport = current.get(EXTERNAL_TRANSPORT_CONFIG_PATH[-1])
+            if isinstance(external_transport, dict):
+                transport_type = str(external_transport.get("type") or "").strip()
+                params = external_transport.get("params")
+                params = dict(params) if isinstance(params, dict) else {}
+            else:
+                transport_type = ""
+                params = {}
+            if transport_type and transport_type != "hybrid":
+                raise ValueError(
+                    "external_cli_agents needs a cross-process agent but external_transport.type must be hybrid"
+                )
+            if not params.get("external_publish_url"):
+                url = str(publish_url or "").strip()
+                if not url:
+                    raise ValueError(
+                        "external_cli_agents needs a cross-process agent but external_cli_publish_url is empty"
+                    )
+                params["external_publish_url"] = url
+            current[EXTERNAL_TRANSPORT_CONFIG_PATH[-1]] = {"type": "hybrid", "params": params}
+        else:
+            current.pop(EXTERNAL_TRANSPORT_CONFIG_PATH[-1], None)
+
+        dump_yaml_round_trip(CONFIG_YAML_PATH, data)
 
 
 def update_external_cli_path_histories_in_config(histories: dict[str, list[str]]) -> None:
@@ -3587,17 +3604,21 @@ def update_external_cli_path_histories_in_config(histories: dict[str, list[str]]
             # was replaced last, the one the dropdown most needs to keep.
             normalized[name] = deduped[-EXTERNAL_CLI_PATH_HISTORY_LIMIT:]
 
-    data = load_yaml_round_trip(CONFIG_YAML_PATH)
-    current = data
-    path_so_far: list[str] = []
-    for segment in EXTERNAL_CLI_PATH_HISTORIES_CONFIG_PATH[:-1]:
-        path_so_far.append(segment)
-        current = _ensure_config_object(current, segment, ".".join(path_so_far))
-    if normalized:
-        current[EXTERNAL_CLI_PATH_HISTORIES_CONFIG_PATH[-1]] = normalized
-    else:
-        current.pop(EXTERNAL_CLI_PATH_HISTORIES_CONFIG_PATH[-1], None)
-    dump_yaml_round_trip(CONFIG_YAML_PATH, data)
+    # Cross-process read-modify-write: the gateway process runs the sibling
+    # prune against the same config.yaml, so hold the shared write boundary
+    # (threading lock + portalocker) across load and dump.
+    with config_write_lock():
+        data = load_yaml_round_trip(CONFIG_YAML_PATH)
+        current = data
+        path_so_far: list[str] = []
+        for segment in EXTERNAL_CLI_PATH_HISTORIES_CONFIG_PATH[:-1]:
+            path_so_far.append(segment)
+            current = _ensure_config_object(current, segment, ".".join(path_so_far))
+        if normalized:
+            current[EXTERNAL_CLI_PATH_HISTORIES_CONFIG_PATH[-1]] = normalized
+        else:
+            current.pop(EXTERNAL_CLI_PATH_HISTORIES_CONFIG_PATH[-1], None)
+        dump_yaml_round_trip(CONFIG_YAML_PATH, data)
 
 
 def update_external_cli_builtin_models_in_config(catalogs: dict[str, list[dict[str, Any]]]) -> None:
@@ -3609,31 +3630,35 @@ def update_external_cli_builtin_models_in_config(catalogs: dict[str, list[dict[s
     """
     if not catalogs:
         return
-    data = load_yaml_round_trip(CONFIG_YAML_PATH)
-    current = data
-    for segment in EXTERNAL_CLI_AGENTS_CONFIG_PATH[:-1]:
-        nested = current.get(segment) if isinstance(current, dict) else None
-        if not isinstance(nested, dict):
+    # Same cross-process write boundary as the sibling history functions:
+    # one config panel save triggers this right after the history update,
+    # so its load-dump must serialize against the gateway prune too.
+    with config_write_lock():
+        data = load_yaml_round_trip(CONFIG_YAML_PATH)
+        current = data
+        for segment in EXTERNAL_CLI_AGENTS_CONFIG_PATH[:-1]:
+            nested = current.get(segment) if isinstance(current, dict) else None
+            if not isinstance(nested, dict):
+                return
+            current = nested
+        entries = current.get(EXTERNAL_CLI_AGENTS_CONFIG_PATH[-1])
+        if not isinstance(entries, list):
             return
-        current = nested
-    entries = current.get(EXTERNAL_CLI_AGENTS_CONFIG_PATH[-1])
-    if not isinstance(entries, list):
-        return
 
-    changed = False
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        catalog = catalogs.get(str(entry.get("cli_agent") or "").strip())
-        if catalog is None:
-            continue
-        if catalog:
-            entry["builtin_models"] = catalog
-        else:
-            entry.pop("builtin_models", None)
-        changed = True
-    if changed:
-        dump_yaml_round_trip(CONFIG_YAML_PATH, data)
+        changed = False
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            catalog = catalogs.get(str(entry.get("cli_agent") or "").strip())
+            if catalog is None:
+                continue
+            if catalog:
+                entry["builtin_models"] = catalog
+            else:
+                entry.pop("builtin_models", None)
+            changed = True
+        if changed:
+            dump_yaml_round_trip(CONFIG_YAML_PATH, data)
 
 
 def reset_external_cli_agents_in_config() -> None:
@@ -3657,31 +3682,37 @@ def update_swarmflow_budget_in_config(budget: str) -> None:
     """Update ``modes.team.jiuwen_team.swarmflow_budget`` in config.yaml.
 
     Pass an empty string or ``"none"`` to remove the budget ceiling.
+
+    Reentrancy: the caller must not already hold config_write_lock.
     """
-    clear_budget = not budget or budget.strip().lower() in ("none", "null")
-    if clear_budget:
+    # Same cross-process write boundary as the sibling modes.team writers:
+    # a gateway prune or another writer landing between the load and the
+    # dump would be rolled back by the stale snapshot otherwise.
+    with config_write_lock():
+        clear_budget = not budget or budget.strip().lower() in ("none", "null")
+        if clear_budget:
+            data = load_yaml_round_trip(CONFIG_YAML_PATH)
+            current = data
+            for segment in SWARMFLOW_BUDGET_CONFIG_PATH[:-1]:
+                if segment not in current or not isinstance(current, dict):
+                    return  # path doesn't exist, nothing to clear
+                current = current[segment]
+            current.pop(SWARMFLOW_BUDGET_CONFIG_PATH[-1], None)
+            dump_yaml_round_trip(CONFIG_YAML_PATH, data)
+            return
+
+        try:
+            value = int(budget)
+        except (ValueError, TypeError):
+            raise ValueError(f"swarmflow_budget must be a positive integer, got {budget!r}") from None
+        if value <= 0:
+            raise ValueError(f"swarmflow_budget must be a positive integer, got {value}")
         data = load_yaml_round_trip(CONFIG_YAML_PATH)
         current = data
         for segment in SWARMFLOW_BUDGET_CONFIG_PATH[:-1]:
-            if segment not in current or not isinstance(current, dict):
-                return  # path doesn't exist, nothing to clear
-            current = current[segment]
-        current.pop(SWARMFLOW_BUDGET_CONFIG_PATH[-1], None)
+            current = _ensure_config_object(current, segment, ".".join(SWARMFLOW_BUDGET_CONFIG_PATH))
+        current[SWARMFLOW_BUDGET_CONFIG_PATH[-1]] = value
         dump_yaml_round_trip(CONFIG_YAML_PATH, data)
-        return
-
-    try:
-        value = int(budget)
-    except (ValueError, TypeError):
-        raise ValueError(f"swarmflow_budget must be a positive integer, got {budget!r}") from None
-    if value <= 0:
-        raise ValueError(f"swarmflow_budget must be a positive integer, got {value}")
-    data = load_yaml_round_trip(CONFIG_YAML_PATH)
-    current = data
-    for segment in SWARMFLOW_BUDGET_CONFIG_PATH[:-1]:
-        current = _ensure_config_object(current, segment, ".".join(SWARMFLOW_BUDGET_CONFIG_PATH))
-    current[SWARMFLOW_BUDGET_CONFIG_PATH[-1]] = value
-    dump_yaml_round_trip(CONFIG_YAML_PATH, data)
 
 
 def get_mcp_servers() -> list[dict[str, Any]]:
