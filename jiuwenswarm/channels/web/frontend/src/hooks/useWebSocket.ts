@@ -9,6 +9,7 @@ import { isConversationModelGroupBlocked } from '../multi-session/state/conversa
 import { deleteSessionViewport } from '../features/chatTimeline/sessionViewportCache';
 import { parseModelSelection } from '../features/settings/modules/models/modelGroupAdapters';
 import { mayProcessingTrueFrameRelight } from '../features/interruptSettleGuard';
+import { settleTodosIfTurnEnded } from '../features/todoTerminalSettle';
 import { promptWaitsForModeSwitch, queueDrainsInMode } from '../features/sessionMode/modeSwitchGate';
 import { isMultiModelCollaborationEnabled } from '../features/multiModelCollaboration/featureConfig';
 import { foldEnterpriseStreamText } from '../features/enterpriseStreamText';
@@ -91,8 +92,10 @@ import {
 } from '../features/teamConnectionPresentation';
 import {
   bindPendingPermissionCard,
+  isStaleSwarmflowHumanReply,
   pendingQuestionIdentity,
   shouldClearPermissionQuestionsForLifecycleEvent,
+  swarmflowHumanQuestions,
 } from '../stores/pendingQuestionQueue';
 import { requestLogin } from '../stores/authStore';
 import { describeChatError, isFinishedTurnWorkerLifecycleError } from '../features/free-models/chatError';
@@ -1090,6 +1093,16 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
   const userInputVersionRef = useRef(0);
   // 企业版团队取消成功后，丢掉该会话迟到的正文和 is_processing:true，直到用户再发一句。
   const teamCancelLiveSuppressRef = useRef(new Set<string>());
+  // Sessions whose current round has written a failure (chat.error / execution.error).
+  // The idle processing=false frame clears only marks left by PREVIOUS rounds; a
+  // failure written in the round that just ended must survive it — the sidebar
+  // badge is a live "did the latest round fail" indicator, and error rounds may
+  // end without chat.final (team suppresses final / error is the terminal state).
+  // Reset when a live round starts (live processing=true), so the next
+  // error-free round clears stale marks again. Set on every error write,
+  // including replayed ones: a replay-restored failure must not be wiped by a
+  // later live idle frame either.
+  const roundFailureRef = useRef(new Set<string>());
   const activeRequestIdRef = useRef<string | undefined>(undefined);
   const processingRequestIdsRef = useRef(new Map<string, string>());
   // command.goal has no Gateway-generated processing=true frame. Remember its
@@ -2849,6 +2862,12 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
   // 下发 processing=true 帧，这里按 run_id 去重，保证每轮只触发一次列表刷新；
   // Set 会随页面生命周期存在，run_id 含时间戳+随机后缀，不会碰撞，规模也无泄漏之忧。
   const heartbeatStartRefreshedRunIdsRef = useRef<Set<string>>(new Set());
+  // 暂停窗口标记：用户发起 pause 到 ack 落地之间，后端可能先推 processing_status(false)
+  // / chat.error 帧（team pause 的流即以 processing_status(false) 收尾），此时 isPaused
+  // 尚未由 pause ack 置位。靠此标记挡住 todo 终态结算，避免可续跑任务被提前写成
+  // cancelled（暂停契约：pause 不改任务 status）。ack 成功后续跑期间保持；resume /
+  // cancel ack、pause ack 失败、新 processing_status(true) 到达时清除。
+  const pauseSettleGuardRef = useRef<Set<string>>(new Set());
   const closeHeartbeatSessionState = useCallback((sessionId: string, runId: string) => {
     if (heartbeatSessionCloseHandledRunIdsRef.current.has(runId)) return;
     heartbeatSessionCloseHandledRunIdsRef.current.add(runId);
@@ -2859,6 +2878,9 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
     if (goalStillActive) return;
     useChatStore.getState().setProcessing(sessionId, false);
     useChatStore.getState().setThinking(sessionId, false);
+    // 心跳轮异常终态同样要收敛运行中 todo：统一走终态守卫（暂停态/暂停窗口等
+    // 不结算），口径与 processing_status(false) 一致（settleTodosIfTurnEnded）。
+    settleTodosIfTurnEnded(sessionId, pauseSettleGuardRef.current);
     drainTaskQueueIfIdle(sessionId);
   }, [drainTaskQueueIfIdle]);
 
@@ -2897,6 +2919,12 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
           content: newInput,
           timestamp: new Date().toISOString(),
         });
+      }
+      if (intent === 'pause') {
+        // 落暂停窗口标记：ack 之前到达的 processing_status(false) / chat.error 帧
+        // 不得结算运行中 todo（pause ack 才置 isPaused，存在时序缺口）。ack 失败
+        // 或请求异常时在下方清除，避免标记永久阻塞后续正常终态收敛。
+        pauseSettleGuardRef.current.add(sessionId);
       }
       let restoreOwnerProcessing: (() => void) | undefined;
       try {
@@ -2947,6 +2975,7 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
         const result = await request<{ success?: boolean }>('chat.interrupt', params);
         if (result?.success === false) {
           restoreOwnerProcessing?.();
+          if (intent === 'pause') pauseSettleGuardRef.current.delete(sessionId);
           return false;
         }
         if (ownerStopTarget) setOrganizationOwnerStopped(sessionId, true);
@@ -2961,6 +2990,7 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
         return true;
       } catch (error) {
         restoreOwnerProcessing?.();
+        if (intent === 'pause') pauseSettleGuardRef.current.delete(sessionId);
         const webError = error as WebError;
         onErrorRef.current?.(webError.message || t('network.interruptFailed'));
         return false;
@@ -4303,6 +4333,7 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
           }
           if (!chatStore.getRuntime(sessionId)?.isLoadingHistory) {
             chatStore.setExecutionError(sessionId, null);
+            chatStore.setSessionError(sessionId, null);
             chatStore.setProcessing(sessionId, false);
             chatStore.setThinking(sessionId, false);
           }
@@ -4393,6 +4424,10 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
         // on team.completed, so we must NOT reset isProcessing here.
         if (!useChatStore.getState().getRuntime(sessionId)?.isLoadingHistory) {
           useChatStore.getState().setExecutionError(sessionId, null);
+          // 会话条目红叹号是实时错误指示：本轮正常收尾即清除 runtime.error 遗留，
+          // 否则上一轮的报错会挂在成功完成的会话上误导（下一轮开始才清来不及救
+          // "完成后不再有下一轮"的会话）。晚于 final 的 chat.error 仍会重新写入。
+          useChatStore.getState().setSessionError(sessionId, null);
           if (currentMode !== 'team') {
             // 有 active Goal 时，普通问答轮和 Goal 后续执行走同一条流；这次 chat.final 可能只是
             // 普通问答轮的收尾，Goal 紧接着还要继续跑。此时不能把它当"整段彻底结束"处理——
@@ -5305,6 +5340,8 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
         useChatStore.getState().setExecutionError(sessionId, errorMsg);
         onErrorRef.current?.(errorMsg);
         useChatStore.getState().setSessionError(sessionId, errorMsg);
+        // 本轮已失败：processing_status(false) 收尾时不得抹掉这条失败标记。
+        roundFailureRef.current.add(sessionId);
         useChatStore.getState().addMessage(sessionId, {
           id: prefixedMessageId('error-'),
           role: 'system',
@@ -5508,7 +5545,8 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
         // 后端确认 processing=true 时清除本地发送标记——新任务已由后端接管
         if (isProcessingNow) {
           localSendPendingRef.current.delete(sessionId);
-          goalSteerPendingRef.current.delete(sessionId);
+          // 新的执行帧到达即脱离暂停窗口：此后终态帧按正常口径结算 todo。
+          pauseSettleGuardRef.current.delete(sessionId);
           useChatStore.getState().clearInterruptSettled(sessionId);
         }
         // 如果 interrupt_result 指示任务已完成，忽略 processing_status=true
@@ -5533,6 +5571,11 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
           processingRequestId !== processingRequestIdsRef.current.get(sessionId);
         // Replay restores the UI, but its idle event can belong to an earlier turn.
         useChatStore.getState().setProcessing(sessionId, isProcessingNow, { newTurn, fromLiveStatus: !replayed });
+        if (isProcessingNow && !replayed) {
+          // 新一轮实时开始：上一轮的失败标记使命结束（成功轮的收尾点会清掉
+          // 状态，失败轮由收尾点保留），这里重置本轮失败旗标。
+          roundFailureRef.current.delete(sessionId);
+        }
         if (isProcessingNow && processingRequestId) {
           processingRequestIdsRef.current.set(sessionId, processingRequestId);
         }
@@ -5544,6 +5587,19 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
         useWorkspaceStore.getState().patchSession(sessionId, sessionPatch);
         // 企业版 cron 整趟结束以 processing=false 为准（中间段 chat.final 不亮蓝点）
         if (!isProcessingNow) {
+          // 实时（非回放）的 processing=false 是一轮真正结束的信号：清除上一轮
+          // 遗留的会话级错误，避免成功收尾的会话条目挂着旧红叹号。回放的 idle
+          // 事件可能属于更早的轮次（见上文 replay 注释），不参与实时错误清理。
+          // error 与 executionError 由同一渲染判据（error || executionError）消费，
+          // 写点（chat.error/execution.error）成对写入，这里必须成对清除。
+          // 但本轮刚发生的失败不能在这里抹掉：错误轮可能没有 chat.final
+          // （team 抑制 final/错误即终态），红叹号是「最新一轮是否出错」的实时
+          // 指示，失败轮收尾后标记必须保留，直到下一轮实时开始（上方重置旗标）
+          // 且未再失败时才由这里清除。
+          if (!replayed && !roundFailureRef.current.has(sessionId)) {
+            useChatStore.getState().setExecutionError(sessionId, null);
+            useChatStore.getState().setSessionError(sessionId, null);
+          }
           const cronMeta = payload.cron as Record<string, unknown> | undefined;
           let cronJobId =
             cronMeta && typeof cronMeta.job_id === 'string' ? cronMeta.job_id.trim() : '';
@@ -5588,6 +5644,11 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
           });
           useChatStore.getState().stopStreaming(sessionId);
           useChatStore.getState().settleHistoricalToolExecutions(sessionId);
+          // 轮次终态兜底：运行中的 todo 若因本轮异常终止或收尾 todo.updated 丢帧而停在
+          // in_progress，右侧「最近任务」的行内 spinner 会永久旋转（本应随会话一起停下）。
+          // 统一走终态守卫：暂停态 / 暂停窗口 / 历史加载 / 团队 / Goal 续跑均不结算
+          // （settleTodosIfTurnEnded，与 chat.error / 心跳收口共用同一口径）。
+          settleTodosIfTurnEnded(sessionId, pauseSettleGuardRef.current);
           // 压缩提示收尾兜底：team pause 的流以 processing_status(false) 收尾
           // 而不是 chat.final，这里对齐"任务真正结束"信号收掉压缩行/展示徽标
           // （finish 内部对 cancelled/paused 运行态不展示完成徽标）。
@@ -5781,6 +5842,9 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
           useChatStore.getState().setProcessing(sessionId, false);
           useChatStore.getState().stopStreaming(sessionId);
           localSendPendingRef.current.delete(sessionId);
+          // 转发流已死，processing_status(false) 可能永远不来：统一走终态守卫
+          // 收敛运行中 todo（暂停态/暂停窗口等不结算，settleTodosIfTurnEnded）。
+          settleTodosIfTurnEnded(sessionId, pauseSettleGuardRef.current);
           updateSession(sessionId, { is_processing: false });
           useWorkspaceStore.getState().patchSession(sessionId, { is_processing: false });
         }
@@ -5885,15 +5949,35 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
             useChatStore.getState().setProcessing(sessionId, false);
             drainTaskQueueIfIdle(sessionId);
             localSendPendingRef.current.delete(sessionId);
+            // 错误即本轮终态（processing_status(false) 丢帧时这里是唯一复位点）：
+            // 统一走终态守卫收敛运行中 todo（暂停态/暂停窗口等不结算，
+            // settleTodosIfTurnEnded，与 processing_status(false) 共用同一口径）。
+            settleTodosIfTurnEnded(sessionId, pauseSettleGuardRef.current);
             updateSession(sessionId, { is_processing: false });
             useWorkspaceStore.getState().patchSession(sessionId, { is_processing: false });
           }
         }
+        // A swarmflow human reply whose team runtime is already gone (stopped,
+        // switched, restarted, or the run finished) fails with a receipt-shaped
+        // chat.error: ok:false plus the raw "not_active" code. The submit ack
+        // may already have consumed the card, so clear whatever is left and
+        // keep the internal code out of the conversation.
+        if (isStaleSwarmflowHumanReply(payload)) {
+          const chatState = useChatStore.getState();
+          const pendingQuestions = chatState.getRuntime(sessionId)?.pendingQuestions ?? [];
+          for (const question of swarmflowHumanQuestions(pendingQuestions)) {
+            chatState.consumePendingQuestion(sessionId, question);
+          }
+          return;
+        }
         useChatStore.getState().setExecutionError(sessionId, errorMsg);
         onErrorRef.current?.(errorMsg);
         useChatStore.getState().setSessionError(sessionId, errorMsg);
+        // 本轮已失败：processing_status(false) 收尾时不得抹掉这条失败标记。
+        roundFailureRef.current.add(sessionId);
         useChatStore.getState().addMessage(sessionId, {
-          id: isSessionBudgetExhausted ? sessionBudgetErrorId : prefixedMessageId('error-'),
+          id: isSessionBudgetExhausted ? sessionBudgetErrorId :
+            typeof payload.message_id === 'string' ? payload.message_id : prefixedMessageId('error-'),
           role: 'system',
           content: t('network.errorPrefix', { message: errorMsg }),
           timestamp: new Date().toISOString(),
@@ -6085,8 +6169,17 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
             // 不经过 currentStreamId，这里显式收尾，避免光标一直闪。
             closeActiveTeamLeaderMessages(sessionId);
           }
+          if (!resultPayload.success) {
+            // pause ack 失败：暂停未生效（失败回执可能缺 work_stopped 字段，
+            // 不能嵌在 pauseWorkStopped 的 else 里），解除暂停窗口标记，
+            // 不阻塞该会话后续正常的 todo 终态收敛。
+            pauseSettleGuardRef.current.delete(sessionId);
+          }
         } else if (resultPayload.intent === 'resume') {
           if (resultPayload.success) {
+            // 恢复成功：解除暂停窗口标记。本轮此后若以 processing_status(false) /
+            // chat.error 终态收尾，可按正常口径结算。
+            pauseSettleGuardRef.current.delete(sessionId);
             setOrganizationOwnerStopped(sessionId, false);
             // 直接设置所有状态值
             if (hasActiveTask) {
@@ -6099,6 +6192,9 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
               useChatStore.getState().setPaused(sessionId, false);
               useChatStore.getState().setProcessing(sessionId, false);
               useChatStore.getState().setThinking(sessionId, false);
+              // 已无可续跑任务：本轮（含暂停前那一段）就此终局，收敛卡在
+              // in_progress 的 todo，防止右侧任务行在无后续轮次时永久旋转。
+              settleTodosIfTurnEnded(sessionId, pauseSettleGuardRef.current);
               if (!settleUnavailableTeamRuntime(sessionId)) {
                 useSessionStore.getState().thawRunningTeamTasks(sessionId);
               }
@@ -6112,6 +6208,8 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
             }
           }
         } else if (resultPayload.intent === 'cancel') {
+          // 取消即本轮终局：解除暂停窗口标记（todo 由下方服务端快照结算）。
+          pauseSettleGuardRef.current.delete(sessionId);
           // The SSE may already be closed; use the authoritative cancel snapshot.
           if (resultPayload.success && Array.isArray(payload.todos)) {
             useTodoStore.getState().setTodos(
@@ -6305,6 +6403,9 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
           && planContent
           && normalizedPayload.request_id
           && !planBubbleRequestIdsRef.current.has(normalizedPayload.request_id)
+          && !useChatStore.getState().getRuntime(sessionId)?.messages.some(
+            (message) => message.id === 'plan-' + normalizedPayload.request_id
+          )
         ) {
           planBubbleRequestIdsRef.current.add(normalizedPayload.request_id);
           useChatStore.getState().addMessage(sessionId, {
@@ -6787,6 +6888,9 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
         if (!sessionId) return;
         flushPendingStreamDelta(sessionId);
         useChatStore.getState().setExecutionError(sessionId, null);
+        // 会话终态兜底：与 executionError 同步清掉会话级错误遗留，终态后
+        // 不再有 processing_status(true) 来救，红叹号不能挂在已结束的会话上。
+        useChatStore.getState().setSessionError(sessionId, null);
         useChatStore.getState().setProcessing(sessionId, false);
         useChatStore.getState().setThinking(sessionId, false);
         // 会话终态兜底收口思考段（已闭合为幂等空操作）：错误路径可能没有

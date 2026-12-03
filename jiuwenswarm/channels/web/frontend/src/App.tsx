@@ -61,6 +61,7 @@ import { TeamPanel } from './components/TeamPanel';
 import { RsiPage } from './features/rsi/RsiPage';
 import { ReaSetupPage } from './features/reaSetup/ReaSetupPage';
 import {
+  isREAPlatformSupported,
   normalizeREAEnabled,
   setREAFeatureEnabled,
   useREAFeatureEnabled,
@@ -80,7 +81,9 @@ import { watchCronExecutionSessions, watchCronRunUpdates } from './features/cron
 import {
   markCronOptimisticProcessing,
   shouldKeepLocalCronProcessing,
+  shouldMarkCronOptimisticProcessing,
 } from './features/cron/cronProcessingGuard';
+import type { CronSelectSessionOptions } from './components/CronPanel';
 import { maySnapshotRelightProcessing } from './features/interruptSettleGuard';
 import { mergeCronRunUserSeed } from './features/cron/cronSeedMessage';
 import HeartbeatPanel from './components/HeartbeatPanel';
@@ -91,7 +94,8 @@ import type { ExternalCliInstallStatuses } from './components/ExternalCliInstall
 import { PersonalContextPanel } from './components/PersonalContext';
 import { Button, LoadingSpinner, ToastStack, toast } from './components/ui';
 import { SettingsPage } from './features/settings/SettingsPage';
-import type { SettingsPageDefinition } from './features/settings/registry/types';
+import type { SettingsPageDefinition, SettingsSectionAccessNode } from './features/settings/registry/types';
+import { usePluginSettingsCatalogWarmup } from './features/settings/registry/usePluginSettings';
 import type { SettingsRequest } from './features/settings/services/settingsContract';
 import {
   SETTINGS_MODULE_NAVIGATION_EVENT,
@@ -236,6 +240,7 @@ import { toDisplaySessionTitle } from './utils/documentMessage';
 import {
   getHiddenNavItemsForPlatform,
   resolveFrontendPlatform,
+  resolveRuntimeOS,
   type SidebarNavKey,
 } from './utils/frontendPlatform';
 import {
@@ -293,6 +298,7 @@ import {
   SingleAgentSurface,
   type ChatSurfaceView,
 } from './features/trajectory/SingleAgentSurface';
+import { usePluginTrajectorySelection } from './features/trajectory/usePluginTrajectorySelection';
 import {
   shouldInsetTrajectoryForFloatingTasks,
   trajectoryComposerClearance,
@@ -1212,6 +1218,11 @@ function AppContent({
   const leaveDiagnosisView = useCallback(() => {
     selectChatSurfaceView('chat');
   }, [selectChatSurfaceView]);
+  const { selection: pluginTrajectorySelection, complete: completePluginTrajectorySelection } = usePluginTrajectorySelection(
+    sessionId,
+    diagnosisEntryAvailable,
+    selectChatSurfaceView,
+  );
   const returnToChatAfterFill = useCallback(() => {
     selectChatSurfaceView('chat');
     setComposerFocusNonce((nonce) => nonce + 1);
@@ -1419,9 +1430,23 @@ function AppContent({
     import.meta.env.MODE,
     typeof serverConfig?.runtime_platform === 'string' ? serverConfig.runtime_platform : undefined,
   );
+  const runtimeOS = resolveRuntimeOS(
+    typeof serverConfig?.runtime_os === 'string' ? serverConfig.runtime_os : undefined,
+    typeof serverConfig?.runtime_platform === 'string' ? serverConfig.runtime_platform : undefined,
+  );
   const rsiFeatureEnabled = useRSIFeatureEnabled();
   const reaFeatureEnabled = useREAFeatureEnabled();
+  const reaPlatformSupported = isREAPlatformSupported(runtimeOS);
+  const reaEntryEnabled = reaFeatureEnabled && reaPlatformSupported;
   const workspaceQuotaEnabled = useWorkspaceQuotaEnabled();
+  const hiddenSettingsSections = useMemo<SettingsSectionAccessNode[]>(
+    () => (
+      reaPlatformSupported
+        ? []
+        : [{ kind: 'section', moduleId: 'experimental', sectionId: 'rea' }]
+    ),
+    [reaPlatformSupported],
+  );
   const hiddenNavItems = useMemo<MainNavKey[]>(() => {
     const base: MainNavKey[] = [
       ...getHiddenNavItemsForPlatform(frontendPlatform),
@@ -1434,7 +1459,7 @@ function AppContent({
     }
     const hiddenFeatureItems: MainNavKey[] = [
       ...(rsiFeatureEnabled ? [] : ['experiments' as const]),
-      ...(reaFeatureEnabled ? [] : ['rea' as const]),
+      ...(reaEntryEnabled ? [] : ['rea' as const]),
     ];
     const rsiFiltered: MainNavKey[] = hiddenFeatureItems.length > 0
       ? [...base, ...hiddenFeatureItems]
@@ -1446,7 +1471,7 @@ function AppContent({
     // 总开关关闭时隐藏导航入口（设置页入口保留，供打开总开关）
     if (!masterEnabled) return [...rsiFiltered, 'personalContext'];
     return rsiFiltered;
-  }, [frontendPlatform, masterEnabled, memoryEnabled, reaFeatureEnabled, rsiFeatureEnabled, workspaceQuotaEnabled]);
+  }, [frontendPlatform, masterEnabled, memoryEnabled, reaEntryEnabled, rsiFeatureEnabled, workspaceQuotaEnabled]);
   const jiuwenMateHiddenPages = useMemo<JiuwenMateExistingPage[]>(
     () => [
       ...(FEATURE_PERSONAL_CONTEXT_UI && masterEnabled ? [] : ['personalContext' as const]),
@@ -1476,10 +1501,10 @@ function AppContent({
   }, [activeNav, rsiFeatureEnabled]);
 
   useEffect(() => {
-    if (!reaFeatureEnabled && activeNav === 'rea') {
+    if (!reaEntryEnabled && activeNav === 'rea') {
       setActiveNav('chat');
     }
-  }, [activeNav, reaFeatureEnabled]);
+  }, [activeNav, reaEntryEnabled]);
 
   useEffect(() => {
     if (!serverConfig) {
@@ -1720,6 +1745,13 @@ function AppContent({
   const applicationPlugins = applicationPluginState.plugins;
   const visibleApplicationPlugins = enabledApplicationPlugins(applicationPlugins);
   const settingsRequest = useMemo(() => resolveSettingsRequest(request), [request, resolveSettingsRequest]);
+  // Plugin settings menus are loaded once the connection is ready and kept for the whole page, so Settings
+  // shows them at once, on the first visit and after switching back from another page (#7257).
+  const subscribeInstalledPackages = useCallback(
+    (listener: () => void) => webClient.on('extensions.v2.installed', listener),
+    [],
+  );
+  usePluginSettingsCatalogWarmup(settingsRequest, isConnected, subscribeInstalledPackages);
 
   useEffect(() => {
     if (!isConnected || !window.jiuwenDesktop?.isElectron) return;
@@ -2398,7 +2430,12 @@ function AppContent({
       }
       // Enterprise HTTP refresh: rebuild pause UI from AgentServer pool state.
       // Do this before history merge so later team-board restore can re-freeze.
-      if (session.is_paused === true) {
+      const stalePause = session.is_paused === true && !snapshotMatchesCurrentTurn;
+      if (stalePause) {
+        // Keep the newer turn's state in the session lists as well as the chat.
+        session.is_paused = currentRuntime?.isPaused ?? false;
+        session.is_processing = currentRuntime?.isProcessing ?? false;
+      } else if (session.is_paused === true) {
         useChatStore.getState().setPaused(targetSessionId, true);
         useChatStore.getState().setProcessing(targetSessionId, false);
         useChatStore.getState().setThinking(targetSessionId, false);
@@ -2441,7 +2478,7 @@ function AppContent({
       //
       // 企业版 cron 执行态走 /sessions/{id}/live，不写进 web channel 的 busy 表，
       // metadata 常误报 false。乐观宽限期内挡住误报；权威 idle / 宽限过期必须放行。
-      if (typeof session.is_processing === 'boolean' && !recoveryPending) {
+      if (!stalePause && typeof session.is_processing === 'boolean' && !recoveryPending) {
         const localProcessing = runtime?.isProcessing ?? false;
         const locallyBusy = runtime?.foregroundIsProcessing === true;
         const trackedLastRun = Object.values(useCronStore.getState().lastRunSessionId).includes(
@@ -4787,7 +4824,13 @@ function AppContent({
   ]);
 
   const performSessionRestore = useCallback(
-    async (targetSessionId: string, targetMode?: string, targetSession?: Session, seedUserMessage?: string, options?: { canActivate?: () => boolean }) => {
+    async (
+      targetSessionId: string,
+      targetMode?: string,
+      targetSession?: Session,
+      seedUserMessage?: string,
+      options?: { canActivate?: () => boolean; cronDeliveryChannel?: string },
+    ) => {
       if (options?.canActivate && !options.canActivate()) return;
       for (const sid of pendingSessionEventReleasesRef.current.keys()) {
         if (sid !== targetSessionId) releasePendingSessionEvents(sid);
@@ -4877,12 +4920,18 @@ function AppContent({
       // 「立即执行」跳进会话时同样立刻标上，对话里才会马上出现「任务执行 Xs」提示。
       // 必须放在上面 ensureRuntime 默认 setProcessing(false) 之后，否则会被盖掉。
       // mark 开启宽限期：挡住紧随其后的 metadata 误报，超时后仍放行以免永久卡住。
+      // 个人版非 web 推送渠道不亮灯：结果只去飞书等渠道，网页收不到终态会一直转圈。
       if (seedUserMessage?.trim()) {
         // An immediate cron run is a new execution. Do not let a settle barrier
         // retained from the previous Goal rewrite its busy metadata to idle.
         useChatStore.getState().clearInterruptSettled(targetSessionId);
-        markCronOptimisticProcessing(targetSessionId);
-        setProcessing(targetSessionId, true);
+        if (shouldMarkCronOptimisticProcessing({
+          isEnterprise: isEnterprise(),
+          targets: options?.cronDeliveryChannel,
+        })) {
+          markCronOptimisticProcessing(targetSessionId);
+          setProcessing(targetSessionId, true);
+        }
       }
       // 确保 session runtime 存在；否则 useSessionStore.setMode 会因找不到 runtime 而直接跳过，
       // 导致从会话页签恢复后前端 mode 不会切换到目标会话对应的 mode。
@@ -4954,7 +5003,7 @@ function AppContent({
       targetMode?: string,
       targetSession?: Session,
       seedUserMessage?: string,
-      options?: { canActivate?: () => boolean },
+      options?: { canActivate?: () => boolean; cronDeliveryChannel?: string },
     ): Promise<void> => {
       // WebSocket requests are processed concurrently by AgentServer. Queue
       // navigation here so rapid A -> B -> C clicks cannot race and let an
@@ -5730,6 +5779,7 @@ const showWorkspaceDivider = effectiveTeamAreaExpanded && !showConversationNotFo
           externalCliDetectResults={externalCliDetectResults}
           onExternalCliDetectResultsChange={setExternalCliDetectResults}
           initialModuleId={settingsNavigation?.moduleId}
+          hiddenSections={hiddenSettingsSections}
           navigationTarget={settingsNavigation}
         />
       </div>
@@ -6081,6 +6131,8 @@ const showWorkspaceDivider = effectiveTeamAreaExpanded && !showConversationNotFo
                           onBack={leaveDiagnosisView}
                           onComposerPolicyChange={setDiagnosisComposerPolicy}
                           onComposerFilled={returnToChatAfterFill}
+                          pluginGenerationSelection={pluginTrajectorySelection}
+                          onPluginGenerationSelectionComplete={completePluginTrajectorySelection}
                         />
                       </Suspense>
                     )}
@@ -6164,7 +6216,7 @@ const showWorkspaceDivider = effectiveTeamAreaExpanded && !showConversationNotFo
             />
           </div>
         )}
-        {activeNav === 'rea' && (
+        {reaEntryEnabled && activeNav === 'rea' && (
           <div className="app-section">
             <ReaSetupPage
               onUseRea={(prompt) =>
@@ -6245,9 +6297,11 @@ const showWorkspaceDivider = effectiveTeamAreaExpanded && !showConversationNotFo
               <CronPanel
                   sessionId={sessionId}
                   onCreateViaChat={(initialInputValue) => requestSessionNavigation('new', { initialInputValue })}
-                  onSelectSession={(session, seedUserMessage) => {
+                  onSelectSession={(session, seedUserMessage, selectOptions?: CronSelectSessionOptions) => {
                   if (typeof session === 'string') {
-                    return handleRestoreSession(session, undefined, undefined, seedUserMessage);
+                    return handleRestoreSession(session, undefined, undefined, seedUserMessage, {
+                      cronDeliveryChannel: selectOptions?.deliveryChannel,
+                    });
                   }
                   requestSessionNavigation(session);
                   }}
@@ -6278,6 +6332,7 @@ const showWorkspaceDivider = effectiveTeamAreaExpanded && !showConversationNotFo
               externalCliDetectResults={externalCliDetectResults}
               onExternalCliDetectResultsChange={setExternalCliDetectResults}
               initialModuleId={requestedSettingsNavigation?.moduleId}
+              hiddenSections={hiddenSettingsSections}
               navigationTarget={requestedSettingsNavigation ?? undefined}
               sidebar={{
                 isActive: activeNav === 'settings',

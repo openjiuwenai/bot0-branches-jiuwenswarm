@@ -15,6 +15,18 @@ from jiuwenswarm.common.schema.agent import AgentRequest
 from jiuwenswarm.common.schema.message import ReqMethod
 
 
+def _workflow_unavailable_error() -> str:
+    from jiuwenswarm.common.i18n import t
+    from jiuwenswarm.enterprise.config.preferred_language import (
+        resolve_preferred_language,
+    )
+
+    return t(
+        "enterprise.team.workflow_unavailable",
+        language=resolve_preferred_language(),
+    )
+
+
 class _FakeWS:
     """Fake WebSocket that records sent messages."""
 
@@ -261,7 +273,7 @@ class TestHandleSwarmflowControl:
                 team_state="paused",
             )
             assert resp["ok"] is False
-            assert resp["payload"].get("error") == "工作流控制不可用，发送一条消息唤醒团队后即可使用。"
+            assert resp["payload"].get("error") == _workflow_unavailable_error()
             assert ctl.calls == []
 
     async def test_stopped_team_reports_authoritative_terminal_run(self) -> None:
@@ -309,7 +321,7 @@ class TestHandleSwarmflowControl:
         )
         assert controller.calls == []
         assert resp["ok"] is False
-        assert resp["payload"].get("error") == "工作流控制不可用，发送一条消息唤醒团队后即可使用。"
+        assert resp["payload"].get("error") == _workflow_unavailable_error()
 
     async def test_controller_false_returns_not_found(self) -> None:
         resp, controller = await self._invoke(

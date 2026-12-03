@@ -594,8 +594,14 @@ interface PersistMediaResponse {
 
 function formatAttachmentSize(size: number): string {
   if (size < 1024) return `${size} B`;
-  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
-  return `${(size / 1024 / 1024).toFixed(1)} MB`;
+  // 按取整后的数值判断进位：1048575B 按 KB 取一位小数是 1024.0，应显示为 1.0 MB。
+  if (size < 1024 * 1024 && Number((size / 1024).toFixed(1)) < 1024) {
+    return `${(size / 1024).toFixed(1)} KB`;
+  }
+  if (size < 1024 * 1024 * 1024 && Number((size / 1024 / 1024).toFixed(1)) < 1024) {
+    return `${(size / 1024 / 1024).toFixed(1)} MB`;
+  }
+  return `${(size / 1024 / 1024 / 1024).toFixed(1)} GB`;
 }
 
 function makeAttachmentId(file: File): string {
@@ -1257,17 +1263,17 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
     void getTeamQuota()
       .then((quota) => {
         if (cancelled) return;
-        const userLimit = quota.teams.limit;
-        const userUsed = quota.teams.used;
-        if (userLimit > 0 && userUsed >= userLimit) {
-          setTeamQuotaHint(t('teams.createUserFull', { limit: userLimit }));
-          setTeamCreateBlocked(true);
-          return;
-        }
         const orgLimit = quota.org?.limit ?? 0;
         const orgUsed = quota.org?.used ?? 0;
         if (orgLimit > 0 && orgUsed >= orgLimit) {
           setTeamQuotaHint(t('teams.createOrgFull', { limit: orgLimit }));
+          setTeamCreateBlocked(true);
+          return;
+        }
+        const userLimit = quota.teams.limit;
+        const userUsed = quota.teams.used;
+        if (userLimit > 0 && userUsed >= userLimit) {
+          setTeamQuotaHint(t('teams.createUserFull', { limit: userLimit }));
           setTeamCreateBlocked(true);
           return;
         }
