@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  keepControlPlaneOnPartial,
   loadTeamPanelSources,
   teamsAfterLoad,
 } from '../node_modules/.cache/team-panel-load/components/TeamPanel/teamPanelLoad.js';
@@ -94,4 +95,37 @@ test('a partial or successful refresh applies the newly loaded teams', () => {
   const next = [{ name: 'team-b' }];
   assert.deepEqual(teamsAfterLoad(previous, next, 'partial'), next);
   assert.deepEqual(teamsAfterLoad(previous, next, 'ok'), next);
+});
+
+test('a failed team.list keeps the running status and stop button of a session team', () => {
+  const previous = [
+    { name: 'team-a', sessionCount: 1, teamId: 'team-1', status: 'running', memberCount: 3 },
+  ];
+  const sessionOnly = [{ name: 'team-a', sessionCount: 1 }];
+
+  const merged = keepControlPlaneOnPartial(sessionOnly, previous, true);
+
+  assert.equal(merged[0].teamId, 'team-1');
+  assert.equal(merged[0].status, 'running');
+  assert.equal(merged[0].memberCount, 3);
+});
+
+test('a failed team.list keeps control-plane teams that no longer have a session row', () => {
+  const previous = [
+    { name: 'team-a', sessionCount: 1, teamId: 'team-1', status: 'paused' },
+    { name: 'team-b', sessionCount: 1, teamId: 'team-2', status: 'running' },
+  ];
+  const sessionOnly = [{ name: 'team-a', sessionCount: 1 }];
+
+  const merged = keepControlPlaneOnPartial(sessionOnly, previous, true);
+
+  assert.deepEqual(merged.map((team) => team.name).sort(), ['team-a', 'team-b']);
+  assert.equal(merged.find((team) => team.name === 'team-b').status, 'running');
+});
+
+test('a successful team.list does not need the previous control-plane snapshot', () => {
+  const previous = [{ name: 'team-a', teamId: 'team-1', status: 'running' }];
+  const base = [{ name: 'team-a', sessionCount: 1 }];
+
+  assert.deepEqual(keepControlPlaneOnPartial(base, previous, false), base);
 });

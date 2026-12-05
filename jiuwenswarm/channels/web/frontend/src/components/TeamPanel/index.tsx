@@ -11,7 +11,7 @@ import {
 } from '../../services/teamApi';
 import { isEnterprise } from '../../edition';
 import { toDisplaySessionTitle } from '../../utils/documentMessage';
-import { loadTeamPanelSources, teamsAfterLoad } from './teamPanelLoad';
+import { keepControlPlaneOnPartial, loadTeamPanelSources, teamsAfterLoad } from './teamPanelLoad';
 
 interface SessionListResponse {
   sessions?: unknown[];
@@ -228,7 +228,9 @@ export function TeamPanel({ onSessionsDeleted }: TeamPanelProps) {
         // A failed session source keeps the previously rendered session titles
         // and still applies any control-plane teams returned by `team.list`.
         const baseTeams = Array.isArray(sessionRows) ? toTeamInfos(sessionRows) : previous;
-        const merged = Array.isArray(controlTeams) ? mergeControlPlaneTeams(baseTeams, controlTeams) : baseTeams;
+        const merged = Array.isArray(controlTeams)
+          ? mergeControlPlaneTeams(baseTeams, controlTeams)
+          : keepControlPlaneOnPartial(baseTeams, previous, outcome.failedSources.includes('control'));
         return teamsAfterLoad(previous, merged, outcome.status);
       });
       if (outcome.status === 'failed') {

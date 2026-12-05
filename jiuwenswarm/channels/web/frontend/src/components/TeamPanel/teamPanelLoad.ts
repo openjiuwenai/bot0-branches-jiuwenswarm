@@ -40,3 +40,48 @@ export async function loadTeamPanelSources<TSession, TControl>(
 export function teamsAfterLoad<T>(previous: T[], next: T[], status: TeamPanelLoadStatus): T[] {
   return status === 'failed' ? previous : next;
 }
+
+export interface ControlPlaneTeamFields {
+  name: string;
+  sessionCount?: number;
+  teamId?: string;
+  status?: unknown;
+  memberCount?: number;
+}
+
+/**
+ * `team.list` 失败时，base 只由 session.list 重建，会丢掉控制面下发的运行
+ * 状态与停止按钮。按团队名把上一次成功取得的控制面字段补回去，并保留仅存在
+ * 于控制面、当前没有会话行的团队。
+ */
+export function keepControlPlaneOnPartial<T extends ControlPlaneTeamFields>(
+  base: T[],
+  previous: T[],
+  controlFailed: boolean,
+): T[] {
+  if (!controlFailed || previous.length === 0) {
+    return base;
+  }
+  const previousByName = new Map<string, T>();
+  for (const team of previous) {
+    if (team.teamId) previousByName.set(team.name, team);
+  }
+  const baseNames = new Set(base.map((team) => team.name));
+  const merged = base.map((team) => {
+    const previousTeam = previousByName.get(team.name);
+    if (!previousTeam) return team;
+    return {
+      ...team,
+      teamId: previousTeam.teamId,
+      status: previousTeam.status,
+      memberCount: previousTeam.memberCount,
+      sessionCount: Math.max(team.sessionCount ?? 0, previousTeam.sessionCount ?? 0),
+    } as T;
+  });
+  for (const team of previous) {
+    if (team.teamId && !baseNames.has(team.name)) {
+      merged.push(team);
+    }
+  }
+  return merged;
+}
