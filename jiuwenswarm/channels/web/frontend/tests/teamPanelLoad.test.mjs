@@ -101,26 +101,40 @@ test('a failed team.list keeps the running status and stop button of a session t
   const previous = [
     { name: 'team-a', sessionCount: 1, teamId: 'team-1', status: 'running', memberCount: 3 },
   ];
-  const sessionOnly = [{ name: 'team-a', sessionCount: 1 }];
+  const sessionOnly = [{ name: 'team-a', sessionCount: 4 }];
 
   const merged = keepControlPlaneOnPartial(sessionOnly, previous, true);
 
   assert.equal(merged[0].teamId, 'team-1');
   assert.equal(merged[0].status, 'running');
   assert.equal(merged[0].memberCount, 3);
+  // sessionCount 必须采用本轮 session.list 的聚合值，而不是旧快照。
+  assert.equal(merged[0].sessionCount, 4);
 });
 
-test('a failed team.list keeps control-plane teams that no longer have a session row', () => {
+test('a failed team.list keeps control-plane teams but not ones already deleted or stopped', () => {
   const previous = [
     { name: 'team-a', sessionCount: 1, teamId: 'team-1', status: 'paused' },
     { name: 'team-b', sessionCount: 1, teamId: 'team-2', status: 'running' },
   ];
-  const sessionOnly = [{ name: 'team-a', sessionCount: 1 }];
+  const sessionOnly = [
+    { name: 'team-a', sessionCount: 1 },
+    { name: 'team-c', sessionCount: 2 },
+  ];
 
   const merged = keepControlPlaneOnPartial(sessionOnly, previous, true);
 
-  assert.deepEqual(merged.map((team) => team.name).sort(), ['team-a', 'team-b']);
+  // 本轮新增的会话团队必须保留，控制面独有团队也会保留。
+  assert.deepEqual(merged.map((team) => team.name).sort(), ['team-a', 'team-b', 'team-c']);
   assert.equal(merged.find((team) => team.name === 'team-b').status, 'running');
+
+  const afterDelete = keepControlPlaneOnPartial(
+    sessionOnly,
+    previous,
+    true,
+    new Set(['team-b']),
+  );
+  assert.equal(afterDelete.some((team) => team.name === 'team-b'), false);
 });
 
 test('a successful team.list does not need the previous control-plane snapshot', () => {

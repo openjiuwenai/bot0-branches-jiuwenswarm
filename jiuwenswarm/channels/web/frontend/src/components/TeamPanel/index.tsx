@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { webRequest } from '../../services/webClient';
 import {
@@ -197,6 +197,8 @@ export function TeamPanel({ onSessionsDeleted }: TeamPanelProps) {
   const [deletingTeamName, setDeletingTeamName] = useState('');
   const [stoppingTeamId, setStoppingTeamId] = useState('');
   const [error, setError] = useState<string | null>(null);
+  // 本次刷新前已确认删除/停止的团队，team.list 失败时不得从旧快照复活。
+  const invalidatedTeamsRef = useRef<Set<string>>(new Set());
 
   const deletingTeam = Boolean(deletingTeamName);
 
@@ -224,13 +226,24 @@ export function TeamPanel({ onSessionsDeleted }: TeamPanelProps) {
         setQuota(null);
         setQuotaError('');
       }
+      // team.list 成功说明控制面已刷新，之前的删除/停止标记不再需要。
+      if (Array.isArray(controlTeams)) {
+        invalidatedTeamsRef.current.clear();
+      }
       setTeams((previous) => {
         // A failed session source keeps the previously rendered session titles
         // and still applies any control-plane teams returned by `team.list`.
         const baseTeams = Array.isArray(sessionRows) ? toTeamInfos(sessionRows) : previous;
         const merged = Array.isArray(controlTeams)
           ? mergeControlPlaneTeams(baseTeams, controlTeams)
-          : keepControlPlaneOnPartial(baseTeams, previous, outcome.failedSources.includes('control'));
+          : sortTeams(
+              keepControlPlaneOnPartial(
+                baseTeams,
+                previous,
+                outcome.failedSources.includes('control'),
+                invalidatedTeamsRef.current,
+              ),
+            );
         return teamsAfterLoad(previous, merged, outcome.status);
       });
       if (outcome.status === 'failed') {
@@ -256,6 +269,7 @@ export function TeamPanel({ onSessionsDeleted }: TeamPanelProps) {
     setStoppingTeamId(team.teamId);
     try {
       await stopTeam({ team_id: team.teamId });
+      invalidatedTeamsRef.current.add(team.name);
       await loadTeams();
     } catch (stopError) {
       console.error('Failed to stop team:', stopError);
@@ -303,6 +317,7 @@ export function TeamPanel({ onSessionsDeleted }: TeamPanelProps) {
         setError(t('teams.errors.deleteTeam', { team: label }));
         return;
       }
+      invalidatedTeamsRef.current.add(team.name);
       await loadTeams();
       try {
         await onSessionsDeleted?.(response.session_ids ?? []);

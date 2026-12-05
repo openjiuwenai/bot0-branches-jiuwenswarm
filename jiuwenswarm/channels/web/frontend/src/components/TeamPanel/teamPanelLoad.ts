@@ -58,28 +58,29 @@ export function keepControlPlaneOnPartial<T extends ControlPlaneTeamFields>(
   base: T[],
   previous: T[],
   controlFailed: boolean,
+  invalidatedNames: ReadonlySet<string> = new Set(),
 ): T[] {
   if (!controlFailed || previous.length === 0) {
     return base;
   }
   const previousByName = new Map<string, T>();
   for (const team of previous) {
-    if (team.teamId) previousByName.set(team.name, team);
+    if (team.teamId && !invalidatedNames.has(team.name)) previousByName.set(team.name, team);
   }
   const baseNames = new Set(base.map((team) => team.name));
   const merged = base.map((team) => {
     const previousTeam = previousByName.get(team.name);
     if (!previousTeam) return team;
+    // sessionCount 来自本轮 session.list 的聚合，必须用本轮值；只回填控制面字段。
     return {
       ...team,
       teamId: previousTeam.teamId,
       status: previousTeam.status,
       memberCount: previousTeam.memberCount,
-      sessionCount: Math.max(team.sessionCount ?? 0, previousTeam.sessionCount ?? 0),
     } as T;
   });
   for (const team of previous) {
-    if (team.teamId && !baseNames.has(team.name)) {
+    if (team.teamId && !baseNames.has(team.name) && !invalidatedNames.has(team.name)) {
       merged.push(team);
     }
   }
