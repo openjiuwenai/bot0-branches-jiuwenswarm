@@ -1114,16 +1114,19 @@ export function SkillPanel({
       } catch (error) {
         console.error(error);
         const code = (error as { code?: string } | null)?.code;
-        // 传输层与网关层不确定码意味着 RPC 未必到达终态：前端超时（REQUEST_*）、
+        // 传输层与网关层不确定形态意味着 RPC 未必到达终态：前端超时（REQUEST_*）、
         // WS 断连（WS_*）、上下文切换（CONTEXT_CHANGED_*），网关等待 Agent 响应
         // 超时/断连下发的 AGENT_SERVER_TIMEOUT / AGENT_SERVER_CONNECTION_CLOSED，
-        // 以及网关不可用的 SERVICE_UNAVAILABLE——503 无法证明请求未转发给
-        // Agent（对齐 commitSessionMode UNCERTAIN_CODES 与 office-addin
+        // 网关不可用的 SERVICE_UNAVAILABLE——503 无法证明请求未转发给 Agent；
+        // 以及无 code 的失败——webClient 对 ok:false 仅带错误文本的响应 reject 时
+        // code 为 undefined，正是网关↔AgentServer 链路失败的上报形态，请求可能
+        // 已生效（对齐 commitSessionMode UNCERTAIN_CODES 与 office-addin
         // conversationModel 先例）。此时 Agent 静默任务可能仍在按路径读取源文档，
-        // 不在前端释放，交给 Agent 侧终态清理与 24h TTL 兜底；其余错误（含服务端
-        // 错误响应、上传失败）视为已终态。
+        // 不在前端释放，交给 Agent 侧终态清理与 24h TTL 兜底；带 code 的业务
+        // 错误（服务端已处理并给出明确拒绝理由）视为已终态。
         if (
-          !/^(REQUEST_|WS_|CONTEXT_CHANGED|AGENT_SERVER_|SERVICE_UNAVAILABLE)/.test(code ?? '')
+          code !== undefined &&
+          !/^(REQUEST_|WS_|CONTEXT_CHANGED|AGENT_SERVER_|SERVICE_UNAVAILABLE)/.test(code)
         ) {
           rpcSettled = true;
         }
