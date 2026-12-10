@@ -87,11 +87,12 @@ test('knowledge-to-skill source doc is discarded only after the RPC settles', ()
   assert.match(knowledgeSource, /let rpcSettled = false;/);
   assert.match(knowledgeSource, /await doCreate\(\);/);
   assert.match(knowledgeSource, /rpcSettled = true;\s*\n\s*if \(!data\.success\)/);
-  // 前端超时 / WS 断连 / 网关 Agent 层不确定码（AGENT_SERVER_*）不视为终态，不在前端释放
-  assert.match(knowledgeSource, /\^\(REQUEST_\|WS_\|CONTEXT_CHANGED\|AGENT_SERVER_\)/);
+  // 前端超时 / WS 断连 / 网关 Agent 层不确定码（AGENT_SERVER_*）与网关不可用
+  // （SERVICE_UNAVAILABLE，请求可能已转发至 Agent）不视为终态，不在前端释放
+  assert.match(knowledgeSource, /\^\(REQUEST_\|WS_\|CONTEXT_CHANGED\|AGENT_SERVER_\|SERVICE_UNAVAILABLE\)/);
   assert.match(
     knowledgeSource,
-    /if \(!\/\^\(REQUEST_\|WS_\|CONTEXT_CHANGED\|AGENT_SERVER_\)\/\.test\(code \?\? ''\)\) rpcSettled = true;/,
+    /if \(\s*\n\s*!\/\^\(REQUEST_\|WS_\|CONTEXT_CHANGED\|AGENT_SERVER_\|SERVICE_UNAVAILABLE\)\/\.test\(code \?\? ''\)\s*\n\s*\) \{\s*\n\s*rpcSettled = true;\s*\n\s*\}/,
   );
   assert.match(knowledgeSource, /if \(filePath && rpcSettled\) void discardTempFile\(filePath\);/);
 });
