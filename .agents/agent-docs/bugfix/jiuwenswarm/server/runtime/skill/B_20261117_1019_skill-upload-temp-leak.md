@@ -10,6 +10,7 @@ modules:
 files:
   - jiuwenswarm/server/runtime/skill/skills_multipart_http.py
   - jiuwenswarm/server/runtime/skill/skill_manager.py
+  - jiuwenswarm/server/runtime/agent_adapter/management_requests.py
   - jiuwenswarm/server/runtime/agent_adapter/interface.py
   - jiuwenswarm/channels/web/app_web.py
   - jiuwenswarm/channels/web/frontend/src/components/SkillPanel/index.tsx
