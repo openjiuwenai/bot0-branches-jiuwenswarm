@@ -136,7 +136,7 @@ def test_runsc_username_uses_tool_identity(monkeypatch, agentos_mount_env, setti
     monkeypatch.setattr(sysop_builder, "get_sandbox_endpoint", lambda: endpoint)
 
     extra = sysop_builder._build_adx_extra_params()
-    assert extra["env"] == {"LANG": "C", **expected}
+    assert extra["env"] == {"LANG": "C", "HOME": str(Path.home()), **expected}
     assert env == {"LANG": "C", **configured}
     assert "user" not in extra and "group" not in extra
 
@@ -152,4 +152,5 @@ def test_runsc_skips_unavailable_posix_lookup(monkeypatch, agentos_mount_env, mi
         monkeypatch.setattr(sysop_builder.os, "geteuid", lambda: 2000, raising=False)
         monkeypatch.setitem(sys.modules, "pwd", None)
 
-    assert "env" not in sysop_builder._build_adx_extra_params()
+    extra = sysop_builder._build_adx_extra_params()
+    assert extra["env"] == {"HOME": str(Path.home())}
