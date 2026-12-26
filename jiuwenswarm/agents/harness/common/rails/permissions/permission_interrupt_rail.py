@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -164,6 +165,7 @@ class JiuwenSwarmPermissionInterruptRail(PermissionInterruptRail):
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
+        self.consume_team_tool_card: Callable[[str, str], bool] | None = None
         self.subagent_approvals = SubagentToolApprovals()
         self._exact_persist_callback = exact_persist_callback
         scene_hook = self._host.permission_scene_hook
@@ -638,6 +640,13 @@ class JiuwenSwarmPermissionInterruptRail(PermissionInterruptRail):
     async def before_tool_call(self, ctx: AgentCallbackContext) -> None:
         if plan_hard_rejected(ctx) or root_nonpermission_resume_from_context(ctx) is not None:
             return
+        if self.consume_team_tool_card is not None:
+            call_id = self._resolve_tool_call_id(ctx.inputs.tool_call)
+            answer = self.find_own_answer(ctx.extra, call_id)
+            if answer and not answer.carried and not await asyncio.to_thread(
+                self.consume_team_tool_card, call_id, answer.request.interrupt_id,
+            ):
+                raise AbortError("Team tool approval already consumed")
         self._sync_workspace_root()
         try:
             return await super().before_tool_call(ctx)
