@@ -53,6 +53,7 @@ import {
   isAnsweredAskUserQuestion,
   isQuestionAnswered,
   markQuestionsAnswered as markQueuedQuestionsAnswered,
+  markTeamApprovalAnswered,
 } from './pendingQuestionQueue';
 
 const TOOL_TIMEOUT_MS = 12_000_000;
@@ -2297,6 +2298,7 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
   },
 
   consumePendingQuestion: (sessionId, question) => {
+    markTeamApprovalAnswered(sessionId, question);
     set((state) => {
       const runtime = state.runtimes[sessionId];
       if (!runtime) return state;

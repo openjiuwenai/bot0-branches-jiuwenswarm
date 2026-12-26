@@ -192,6 +192,7 @@ export interface Question {
  * 用户问题请求 Payload（服务端 -> 客户端）
  */
 export interface AskUserQuestionPayload {
+  teamApprovalOwner?: string;
   skill_approval_card?: SkillApprovalCardPayload;
   duplexJobId?: string;
   interruptId?: string;
