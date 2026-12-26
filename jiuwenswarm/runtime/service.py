@@ -3789,6 +3789,7 @@ class AgentRuntime:
         from jiuwenswarm.server.runtime.session.session_metadata import (
             commit_session_permission_selection,
             get_session_metadata,
+            mode_switch_channel_owns,
             mode_switch_session_visible_to,
             session_mode_switch_blocker,
         )
@@ -3797,9 +3798,7 @@ class AgentRuntime:
         if is_enterprise() or request.channel_id != "web":
             raise SessionModeSwitchError("permission control unavailable", code="BAD_REQUEST")
         metadata = get_session_metadata(sid, cache_bust=True, enable_writeback=False)
-        if not metadata or not mode_switch_session_visible_to(
-            metadata, channel_id=request.channel_id, user_id=request.user_id or "",
-        ):
+        if not metadata or not mode_switch_channel_owns(metadata, request.channel_id):
             raise SessionModeSwitchError("session not found", code="NOT_FOUND")
         team = bool(metadata.get("team_name")) or is_team_mode(metadata.get("mode"))
         if team and commit:
@@ -3823,6 +3822,8 @@ class AgentRuntime:
                          and selected.get("bound_team_name") == metadata["team_name"])
             return {"permission_selection": selected, "ready": ready, "read_only": True,
                     "reason": None if ready else "team_not_bound"}
+        # Personal Web shares permission controls. Only guard against a change of creator while waiting.
+        initial_creator = str(metadata.get("user_id") or "").strip()
         manager = await self._get_request_manager(request)
         live = manager.get_session_permission_status(request.channel_id, sid)
         if live and live["isolated"]:
@@ -3831,7 +3832,7 @@ class AgentRuntime:
             lc.write_guard(sid, None)
             current = lc.raw_metadata(sid)
             if not current or not mode_switch_session_visible_to(
-                current, channel_id=request.channel_id, user_id=request.user_id or "",
+                current, channel_id=request.channel_id, user_id=initial_creator,
             ):
                 raise SessionModeSwitchError("session not found", code="NOT_FOUND")
             if current.get("team_name") or is_team_mode(current.get("mode")):
